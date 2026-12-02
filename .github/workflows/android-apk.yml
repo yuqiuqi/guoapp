@@ -12,11 +12,16 @@ on:
       - 'scripts/**'
   workflow_dispatch:
     inputs:
-      edition:
-        description: 'hongguojian = 红果鉴；zhenguojian = 真果鉴（全部站源）'
+      package_name:
+        description: '覆盖旧真果鉴选 com.guoapp.all；旧红果鉴选 com.guoapp.phoenix；新安装可选 com.guoapp.app'
         type: choice
-        default: hongguojian
-        options: [hongguojian, zhenguojian]
+        default: com.guoapp.all
+        options: [com.guoapp.all, com.guoapp.phoenix, com.guoapp.app]
+      bundled_module:
+        description: 'none = 安装后自行添加模块；hongguo = 仅在已获授权并配置部署密钥时内置红果'
+        type: choice
+        default: none
+        options: [none, hongguo]
       abi:
         description: '大多数新手机选 arm64-v8a；老设备选 armeabi-v7a；模拟器选 x86_64'
         type: choice
@@ -27,6 +32,14 @@ on:
         type: choice
         default: test
         options: [test, release]
+      reviewed_commit:
+        description: '正式签名必填：已审查的 fork main 完整 40 位提交 SHA；同步结果不同则停止'
+        type: string
+        required: false
+      reviewed_module_commit:
+        description: '正式签名且内置红果时必填：已审查的模块完整 40 位提交 SHA'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -35,6 +48,13 @@ jobs:
   check_sync:
     runs-on: ubuntu-24.04
     steps:
+      - name: Require main for manual builds
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::手动打包只能从 main 运行。'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -42,7 +62,7 @@ jobs:
         run: node scripts/sync_upstream.test.cjs
 
   sync_upstream:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: check_sync
     runs-on: ubuntu-24.04
     permissions:
@@ -84,17 +104,80 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      EDITION: ${{ inputs.edition || 'hongguojian' }}
+      PACKAGE_NAME: ${{ inputs.package_name || 'com.guoapp.all' }}
+      BUNDLE_MODE: ${{ inputs.bundled_module || 'none' }}
+      MODULE_UPDATE_URL: ${{ vars.MODULE_UPDATE_URL }}
+      MODULE_UPDATE_PUBLIC_KEY: ${{ vars.MODULE_UPDATE_PUBLIC_KEY }}
       ABI: ${{ inputs.abi || 'arm64-v8a' }}
       SIGNING_MODE: ${{ inputs.signing || 'test' }}
       GOPROXY: https://proxy.golang.org,direct
       GOSUMDB: sum.golang.org
       UPDATE_SERVER_URL: ${{ vars.UPDATE_SERVER_URL }}
     steps:
+      - name: Require reviewed commits before release signing
+        if: github.event_name == 'workflow_dispatch' && inputs.signing == 'release'
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          SYNC_COMMIT: ${{ needs.sync_upstream.outputs.commit }}
+          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ || "$REVIEWED_COMMIT" != "$SYNC_COMMIT" ]]; then
+            echo '::error::正式签名需要已审查的完整提交 SHA，且必须与本次同步后的提交一致。请先运行 test 并审查该提交；本次未读取正式签名密钥。'
+            exit 1
+          fi
+          if [[ "$BUNDLE_MODE" == hongguo && ! "$REVIEWED_MODULE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::正式签名且内置模块时必须提供已审查的模块完整提交 SHA。'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.sync_upstream.outputs.commit || github.sha }}
           persist-credentials: false
+      - name: Check upstream Android build contract
+        run: |
+          set -euo pipefail
+          case "$PACKAGE_NAME" in com.guoapp.all|com.guoapp.phoenix|com.guoapp.app) ;; *) exit 1 ;; esac
+          case "$BUNDLE_MODE" in none|hongguo) ;; *) exit 1 ;; esac
+          python3 scripts/build_android.py --help | grep -q -- '--abi'
+          grep -q 'BUNDLED_MODULES' scripts/app_build.py
+          grep -q 'PACKAGE_NAME' android/app/build.gradle.kts
+      - name: Check authorized module access
+        if: github.event_name == 'workflow_dispatch' && inputs.bundled_module == 'hongguo'
+        env:
+          HONGGUO_DEPLOY_KEY: ${{ secrets.HONGGUO_DEPLOY_KEY }}
+        run: |
+          if [[ -z "$HONGGUO_DEPLOY_KEY" ]]; then
+            echo '::error::内置红果需要上游模块仓库授权及 HONGGUO_DEPLOY_KEY；也可以选择 none。'
+            exit 1
+          fi
+      - name: Checkout authorized bundled module
+        if: github.event_name == 'workflow_dispatch' && inputs.bundled_module == 'hongguo'
+        uses: actions/checkout@v4
+        with:
+          repository: guoapp-modules/hongguo
+          ref: ${{ inputs.reviewed_module_commit || '' }}
+          ssh-key: ${{ secrets.HONGGUO_DEPLOY_KEY }}
+          path: bundled-modules/hongguo
+          persist-credentials: false
+      - name: Configure bundled modules
+        env:
+          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUNDLE_MODE" == hongguo ]]; then
+            module_commit=$(git -C bundled-modules/hongguo rev-parse HEAD)
+            if [[ "$SIGNING_MODE" == release && "$module_commit" != "$REVIEWED_MODULE_COMMIT" ]]; then
+              echo '::error::模块实际提交与已审查提交不一致。'
+              exit 1
+            fi
+            printf '内置模块提交：%s\n' "$module_commit"
+            test -s bundled-modules/hongguo/manifest.json
+            test -s bundled-modules/hongguo/main.js
+            echo 'BUNDLED_MODULES=bundled-modules/hongguo' >> "$GITHUB_ENV"
+          else
+            echo 'BUNDLED_MODULES=' >> "$GITHUB_ENV"
+          fi
       - name: Validate build inputs and signing configuration
         env:
           ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
@@ -104,7 +187,6 @@ jobs:
           ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          case "$EDITION" in hongguojian|zhenguojian) ;; *) exit 1 ;; esac
           case "$ABI" in arm64-v8a|armeabi-v7a|x86_64) ;; *) exit 1 ;; esac
           case "$SIGNING_MODE" in
             test)
@@ -159,11 +241,7 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
-          arguments=(--abi "$ABI")
-          if [[ "$EDITION" == zhenguojian ]]; then
-            arguments+=(--all-sources)
-          fi
-          python scripts/build_android.py "${arguments[@]}"
+          python scripts/build_android.py --abi "$ABI"
           git diff --exit-code -- pubspec.yaml pubspec.lock
       - name: Verify APK signature and record download information
         env:
@@ -177,6 +255,19 @@ jobs:
             exit 1
           fi
           apk=${apks[0]}
+          badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
+          package=$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          if [[ "$package" != "$PACKAGE_NAME" ]]; then
+            echo '::error::APK 包名与选择的包名不一致。'
+            exit 1
+          fi
+          version_code=$(printf '%s\n' "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")
+          native_code=$(printf '%s\n' "$badging" | sed -n 's/^native-code: //p' | tr -d "'" | xargs)
+          if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || "$native_code" != "$ABI" ]]; then
+            echo '::error::APK 构建号无效或原生架构与选择不一致。'
+            exit 1
+          fi
+          printf 'APK package=%s ABI=%s versionCode=%s\n' "$package" "$native_code" "$version_code"
           signature=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk")
           actual=$(printf '%s\n' "$signature" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ { print $2; exit }')
           actual=$(printf '%s' "$actual" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
@@ -196,7 +287,8 @@ jobs:
           {
             echo '## Android APK'
             printf -- '- 代码提交：%s\n' "$(git rev-parse HEAD)"
-            printf -- '- 版本：%s；架构：%s；签名模式：%s\n' "$EDITION" "$ABI" "$SIGNING_MODE"
+            printf -- '- 应用包名：%s；架构：%s；签名模式：%s；内置模块：%s\n' "$PACKAGE_NAME" "$ABI" "$SIGNING_MODE"
+            printf -- '- APK 构建号：%s；实际架构：%s\n' "$version_code" "$native_code"
             printf -- '- 文件：%s\n' "$(basename "$target")"
             printf -- '- 签名证书 SHA-256：%s\n' "$actual"
             printf -- '- APK SHA-256：%s\n' "$(sha256sum "$target" | cut -d ' ' -f 1)"
@@ -207,7 +299,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ env.EDITION }}-${{ env.ABI }}-${{ env.SIGNING_MODE }}
+          name: apk-${{ env.PACKAGE_NAME }}-${{ env.ABI }}-${{ env.SIGNING_MODE }}-${{ env.BUNDLE_MODE }}
           path: dist/android/*.apk
           if-no-files-found: error
           retention-days: 14
