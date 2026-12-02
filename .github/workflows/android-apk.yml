@@ -32,6 +32,14 @@ on:
         type: choice
         default: test
         options: [test, release]
+      reviewed_commit:
+        description: '正式签名必填：已审查的 fork main 完整 40 位提交 SHA；同步结果不同则停止'
+        type: string
+        required: false
+      reviewed_module_commit:
+        description: '正式签名且内置红果时必填：已审查的模块完整 40 位提交 SHA'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -40,6 +48,13 @@ jobs:
   check_sync:
     runs-on: ubuntu-24.04
     steps:
+      - name: Require main for manual builds
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::手动打包只能从 main 运行。'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -47,7 +62,7 @@ jobs:
         run: node scripts/sync_upstream.test.cjs
 
   sync_upstream:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: check_sync
     runs-on: ubuntu-24.04
     permissions:
@@ -99,6 +114,22 @@ jobs:
       GOSUMDB: sum.golang.org
       UPDATE_SERVER_URL: ${{ vars.UPDATE_SERVER_URL }}
     steps:
+      - name: Require reviewed commits before release signing
+        if: github.event_name == 'workflow_dispatch' && inputs.signing == 'release'
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          SYNC_COMMIT: ${{ needs.sync_upstream.outputs.commit }}
+          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ || "$REVIEWED_COMMIT" != "$SYNC_COMMIT" ]]; then
+            echo '::error::正式签名需要已审查的完整提交 SHA，且必须与本次同步后的提交一致。请先运行 test 并审查该提交；本次未读取正式签名密钥。'
+            exit 1
+          fi
+          if [[ "$BUNDLE_MODE" == hongguo && ! "$REVIEWED_MODULE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::正式签名且内置模块时必须提供已审查的模块完整提交 SHA。'
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && needs.sync_upstream.outputs.commit || github.sha }}
@@ -125,13 +156,22 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: guoapp-modules/hongguo
+          ref: ${{ inputs.reviewed_module_commit || '' }}
           ssh-key: ${{ secrets.HONGGUO_DEPLOY_KEY }}
           path: bundled-modules/hongguo
           persist-credentials: false
       - name: Configure bundled modules
+        env:
+          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
         run: |
           set -euo pipefail
           if [[ "$BUNDLE_MODE" == hongguo ]]; then
+            module_commit=$(git -C bundled-modules/hongguo rev-parse HEAD)
+            if [[ "$SIGNING_MODE" == release && "$module_commit" != "$REVIEWED_MODULE_COMMIT" ]]; then
+              echo '::error::模块实际提交与已审查提交不一致。'
+              exit 1
+            fi
+            printf '内置模块提交：%s\n' "$module_commit"
             test -s bundled-modules/hongguo/manifest.json
             test -s bundled-modules/hongguo/main.js
             echo 'BUNDLED_MODULES=bundled-modules/hongguo' >> "$GITHUB_ENV"
@@ -221,6 +261,13 @@ jobs:
             echo '::error::APK 包名与选择的包名不一致。'
             exit 1
           fi
+          version_code=$(printf '%s\n' "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")
+          native_code=$(printf '%s\n' "$badging" | sed -n 's/^native-code: //p' | tr -d "'" | xargs)
+          if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || "$native_code" != "$ABI" ]]; then
+            echo '::error::APK 构建号无效或原生架构与选择不一致。'
+            exit 1
+          fi
+          printf 'APK package=%s ABI=%s versionCode=%s\n' "$package" "$native_code" "$version_code"
           signature=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk")
           actual=$(printf '%s\n' "$signature" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ { print $2; exit }')
           actual=$(printf '%s' "$actual" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
@@ -241,6 +288,7 @@ jobs:
             echo '## Android APK'
             printf -- '- 代码提交：%s\n' "$(git rev-parse HEAD)"
             printf -- '- 应用包名：%s；架构：%s；签名模式：%s；内置模块：%s\n' "$PACKAGE_NAME" "$ABI" "$SIGNING_MODE"
+            printf -- '- APK 构建号：%s；实际架构：%s\n' "$version_code" "$native_code"
             printf -- '- 文件：%s\n' "$(basename "$target")"
             printf -- '- 签名证书 SHA-256：%s\n' "$actual"
             printf -- '- APK SHA-256：%s\n' "$(sha256sum "$target" | cut -d ' ' -f 1)"
