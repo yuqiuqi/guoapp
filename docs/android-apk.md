@@ -100,7 +100,9 @@ keytool -list -v -keystore "$HOME/guoapp-signing/guoapp-release.jks" -alias guoa
 3. 等运行成功后，在 **Artifacts** 下载唯一的正式包 `apk-com.guoapp.all-arm64-v8a-release-none`，解压后得到 `guoapp-release.apk`。正式 APK 上传后，流程会清理本次运行的临时签名输入。
 4. 运行摘要会显示 APK 的包名、实际 ABI、构建号、签名证书 SHA-256 及 APK SHA-256。首次构建需要下载 Flutter、Android SDK、NDK 和项目依赖。
 
-打包失败时，已上传的临时签名输入最多保留一天。如果重试时输入已过期，从 **Run workflow** 开始一次新的运行。
+编译或签名失败时，已上传的临时签名输入最多保留一天。如果重试时输入已过期，从 **Run workflow** 开始一次新的运行。
+
+若正式包已上传，只有 `release_cleanup` 失败，选择 **Re-run failed jobs** 即可重试清理。
 
 PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 的 PR 可能需要仓库维护者批准 CI 运行。
 
