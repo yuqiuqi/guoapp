@@ -97,10 +97,10 @@ keytool -list -v -keystore "$HOME/guoapp-signing/guoapp-release.jks" -alias guoa
 
 1. 打开仓库 **Actions → Build Android APK → Run workflow**。
 2. 保持分支为 `main`，点击运行。无需填写包名、架构、签名、SHA 或模块。
-3. 等运行成功后，在 **Artifacts** 下载 `apk-com.guoapp.all-arm64-v8a-release-none`，解压后得到正式签名的 `guoapp-release.apk`。运行中出现的 `signing-input-…` 是仅保留一天的签名输入。
+3. 等运行成功后，在 **Artifacts** 下载唯一的正式包 `apk-com.guoapp.all-arm64-v8a-release-none`，解压后得到 `guoapp-release.apk`。正式 APK 上传后，流程会清理本次运行的临时签名输入。
 4. 运行摘要会显示 APK 的包名、实际 ABI、构建号、签名证书 SHA-256 及 APK SHA-256。首次构建需要下载 Flutter、Android SDK、NDK 和项目依赖。
 
-如果重试时签名输入已过期，从 **Run workflow** 开始一次新的运行。
+打包失败时，已上传的临时签名输入最多保留一天。如果重试时输入已过期，从 **Run workflow** 开始一次新的运行。
 
 PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 的 PR 可能需要仓库维护者批准 CI 运行。
 
@@ -120,6 +120,6 @@ PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 
 
 ## 签名文件的处理范围
 
-编译和 PR CI 使用测试签名，均不读取 Actions Secrets。手动运行在独立的 GitHub 托管任务中下载本次运行的 APK，用 Android SDK 的 `apksigner` 签名。签名任务不检出项目代码、不使用构建缓存，也不运行项目脚本；临时密钥在签名步骤结束时清理。工作流只有读取仓库数据的权限。
+编译和 PR CI 使用测试签名，均不读取 Actions Secrets。手动运行在独立的 GitHub 托管任务中下载本次运行的 APK，用 Android SDK 的 `apksigner` 签名。签名任务不检出项目代码、不使用构建缓存，也不运行项目脚本；临时密钥在签名步骤结束时清理。正式包上传成功后，单独的清理任务使用 Actions 写权限删除本次运行的临时签名输入。
 
 正式产物通过包名、ABI、构建号、签名有效性和 `ANDROID_CERT_SHA256` 核验后才上传。缺少原密钥、指纹或合格的 PR CI 时，正式流程会失败。
