@@ -16,7 +16,7 @@ PR CI 自动生成内部测试 APK，供检查包名、ABI、构建号和安装�
 
 需要更新时，从本仓库 `main` 新建同步分支，将要采用的 `Xanerix/guoapp:main` 提交合并到这个分支，向 `yuqiuqi/guoapp:main` 开 PR。审查应用代码、工作流、构建脚本及依赖，等 PR 的 **Build Android APK** 检查通过后再合并。确认冲突没有覆盖 fork 的 Android 工作流或本地改动。
 
-手动打包只读取触发时的 `main` 提交。它会自动确认该提交通过 PR 合并且对应的 Android APK 检查在合并前成功。未合并的上游更新留待后续 PR。运行摘要会列出合并 PR、CI 运行和实际构建的提交。
+手动打包只读取触发时的 `main` 提交。它会自动确认该提交通过 PR 合并，并核对该 PR 的 Android APK 检查在合并前已通过，测试过的源码与合并后的内容一致。如果 `main` 在测试后有更新，合并前先更新 PR 分支并等待新的检查。未合并的上游更新留待后续 PR。运行摘要会列出合并 PR、CI 运行和实际构建的提交。
 
 ## 二、免费生成正式签名密钥（只做一次）
 
@@ -99,6 +99,8 @@ keytool -list -v -keystore "$HOME/guoapp-signing/guoapp-release.jks" -alias guoa
 2. 保持分支为 `main`，点击运行。无需填写包名、架构、签名、SHA 或模块。
 3. 等运行成功后，在 **Artifacts** 下载 `apk-com.guoapp.all-arm64-v8a-release-none`，解压后得到正式签名的 `guoapp-release.apk`。运行中出现的 `signing-input-…` 是仅保留一天的签名输入。
 4. 运行摘要会显示 APK 的包名、实际 ABI、构建号、签名证书 SHA-256 及 APK SHA-256。首次构建需要下载 Flutter、Android SDK、NDK 和项目依赖。
+
+如果重试时签名输入已过期，从 **Run workflow** 开始一次新的运行。
 
 PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 的 PR 可能需要仓库维护者批准 CI 运行。
 

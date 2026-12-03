@@ -41,22 +41,33 @@ jobs:
             exit 1
           fi
 
+          number=$(jq -r '.number' <<< "$pr")
           head=$(jq -r '.head.sha' <<< "$pr")
           merged_at=$(jq -r '.merged_at' <<< "$pr")
-          check_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/android-apk.yml/runs" \
+          tree=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.commit.tree.sha')
+          proof="PR #$number tested tree $tree"
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/android-apk.yml/runs" \
             --method GET -f event=pull_request -f head_sha="$head" --paginate |
             jq -rs --arg merged_at "$merged_at" '
-              [.[].workflow_runs[] | select(.created_at <= $merged_at)] | first
-              | select(.conclusion == "success") | .id')
-          if [[ -z "$check_run" ]] || ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$check_run/jobs" --paginate |
-            jq -es --arg merged_at "$merged_at" 'any(.[].jobs[];
-              .name == "apk" and .conclusion == "success" and .completed_at <= $merged_at)' > /dev/null; then
-            echo '::error::对应 PR 的最终提交缺少成功的 Android APK CI。'
+              .[].workflow_runs[] | select(.created_at <= $merged_at) | .id')
+          check_run=
+          while IFS= read -r run_id; do
+            [[ -n "$run_id" ]] || continue
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=all" --paginate)
+            if jq -es --arg merged_at "$merged_at" --arg proof "$proof" 'any(.[].jobs[];
+              .name == "apk" and .conclusion == "success" and .completed_at <= $merged_at
+              and any(.steps[]; .name == $proof and .conclusion == "success"))' <<< "$jobs" > /dev/null; then
+              check_run=$run_id
+              break
+            fi
+          done <<< "$runs"
+          if [[ -z "$check_run" ]]; then
+            echo '::error::未找到合并前针对这个 PR 和这份源码通过的 Android APK CI。请核对 PR 检查及合并时的 main 版本。'
             exit 1
           fi
           {
             printf '## 正式打包来源\n'
-            printf -- '- 已合并 PR：[%s](%s)\n' "$(jq -r '.number' <<< "$pr")" "$(jq -r '.html_url' <<< "$pr")"
+            printf -- '- 已合并 PR：[%s](%s)\n' "$number" "$(jq -r '.html_url' <<< "$pr")"
             printf -- '- PR CI：[Android APK](https://github.com/%s/actions/runs/%s)\n' "$GITHUB_REPOSITORY" "$check_run"
             printf -- '- 构建提交：%s\n' "$GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -81,6 +92,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Record PR source tree
+        if: github.event_name == 'pull_request'
+        id: source
+        run: printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - name: Check upstream Android build contract
         run: |
           set -euo pipefail
@@ -160,7 +175,8 @@ jobs:
             printf -- '- 签名证书 SHA-256：%s\n' "$actual"
             printf -- '- APK SHA-256：%s\n' "$(sha256sum "$APK_PATH" | cut -d ' ' -f 1)"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload PR test APK
+      # The signing gate reads this successful step from GitHub's jobs API.
+      - name: 'PR #${{ github.event.pull_request.number }} tested tree ${{ steps.source.outputs.tree }}'
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
@@ -195,6 +211,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.apk.outputs.signing-input-id }}
           path: signing-input
+          merge-multiple: true
       - name: Check signing input and tools
         env:
           INPUT_ID: ${{ needs.apk.outputs.signing-input-id }}
