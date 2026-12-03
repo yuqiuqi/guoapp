@@ -2,214 +2,91 @@ name: Build Android APK
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/android-apk.yml'
-      - 'android/**'
-      - 'lib/**'
-      - 'native/**'
-      - 'packages/**'
-      - 'pubspec.*'
-      - 'scripts/**'
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      package_name:
-        description: '覆盖旧真果鉴选 com.guoapp.all；旧红果鉴选 com.guoapp.phoenix；新安装可选 com.guoapp.app'
-        type: choice
-        default: com.guoapp.all
-        options: [com.guoapp.all, com.guoapp.phoenix, com.guoapp.app]
-      bundled_module:
-        description: 'none = 安装后自行添加模块；hongguo = 仅在已获授权并配置部署密钥时内置红果'
-        type: choice
-        default: none
-        options: [none, hongguo]
-      abi:
-        description: '大多数新手机选 arm64-v8a；老设备选 armeabi-v7a；模拟器选 x86_64'
-        type: choice
-        default: arm64-v8a
-        options: [arm64-v8a, armeabi-v7a, x86_64]
-      signing:
-        description: 'test 无需密钥；release 使用自己的正式密钥，支持后续覆盖升级'
-        type: choice
-        default: test
-        options: [test, release]
-      reviewed_commit:
-        description: '正式签名必填：已审查的 fork main 完整 40 位提交 SHA；同步结果不同则停止'
-        type: string
-        required: false
-      reviewed_module_commit:
-        description: '正式签名且内置红果时必填：已审查的模块完整 40 位提交 SHA'
-        type: string
-        required: false
 
 permissions:
   contents: read
 
+env:
+  PACKAGE_NAME: com.guoapp.all
+  ABI: arm64-v8a
+
 jobs:
-  check_sync:
+  release_gate:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     steps:
-      - name: Require main for manual builds
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify merged main commit and PR APK CI
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
-            echo '::error::手动打包只能从 main 运行。'
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != yuqiuqi/guoapp || "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '::error::正式打包只能从 yuqiuqi/guoapp 的 main 运行。'
             exit 1
           fi
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Test upstream synchronization
-        run: node scripts/sync_upstream.test.cjs
 
-  sync_upstream:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    needs: check_sync
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    concurrency:
-      group: android-upstream-main-${{ github.repository }}
-      cancel-in-progress: false
-    outputs:
-      commit: ${{ steps.sync.outputs.commit }}
-      upstream: ${{ steps.sync.outputs.upstream }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Merge latest upstream into this repository main
-        id: sync
-        uses: actions/github-script@v8
-        with:
-          github-token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
-          script: |
-            const syncUpstream = require('./scripts/sync_upstream.cjs');
-            const result = await syncUpstream({ github, ...context.repo });
-            core.setOutput('commit', result.commit);
-            core.setOutput('upstream', result.upstream);
-            await core.summary
-              .addHeading('Upstream synchronization')
-              .addTable([
-                [{ data: 'Item', header: true }, { data: 'Value', header: true }],
-                ['Upstream', `Xanerix/guoapp:main @ ${result.upstream}`],
-                ['Target', `${context.repo.owner}/${context.repo.repo}:main`],
-                ['Build commit', result.commit],
-                ['Result', result.updated ? 'Merged' : 'Already up to date'],
-              ])
-              .write();
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --paginate |
+            jq -s --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" '
+              add | map(select(.base.repo.full_name == $repo and .base.ref == "main"
+                and .merged_at != null and .merge_commit_sha == $sha)) | first // empty')
+          if [[ -z "$pr" ]]; then
+            echo '::error::本次提交必须通过 PR 合并到 main。同步上游请先开 PR 审查并合并。'
+            exit 1
+          fi
+
+          head=$(jq -r '.head.sha' <<< "$pr")
+          merged_at=$(jq -r '.merged_at' <<< "$pr")
+          check_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/android-apk.yml/runs" \
+            --method GET -f event=pull_request -f head_sha="$head" --paginate |
+            jq -rs --arg merged_at "$merged_at" '
+              [.[].workflow_runs[] | select(.created_at <= $merged_at)] | first
+              | select(.conclusion == "success") | .id')
+          if [[ -z "$check_run" ]] || ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$check_run/jobs" --paginate |
+            jq -es --arg merged_at "$merged_at" 'any(.[].jobs[];
+              .name == "apk" and .conclusion == "success" and .completed_at <= $merged_at)' > /dev/null; then
+            echo '::error::对应 PR 的最终提交缺少成功的 Android APK CI。'
+            exit 1
+          fi
+          {
+            printf '## 正式打包来源\n'
+            printf -- '- 已合并 PR：[%s](%s)\n' "$(jq -r '.number' <<< "$pr")" "$(jq -r '.html_url' <<< "$pr")"
+            printf -- '- PR CI：[Android APK](https://github.com/%s/actions/runs/%s)\n' "$GITHUB_REPOSITORY" "$check_run"
+            printf -- '- 构建提交：%s\n' "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   apk:
-    needs: [check_sync, sync_upstream]
-    if: ${{ always() && !cancelled() && needs.check_sync.result == 'success' && (github.event_name == 'pull_request' || needs.sync_upstream.result == 'success') }}
+    needs: release_gate
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.release_gate.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      signing-input-id: ${{ steps.signing-input.outputs.artifact-id }}
     env:
-      PACKAGE_NAME: ${{ inputs.package_name || 'com.guoapp.all' }}
-      BUNDLE_MODE: ${{ inputs.bundled_module || 'none' }}
+      BUNDLED_MODULES: ''
       MODULE_UPDATE_URL: ${{ vars.MODULE_UPDATE_URL }}
       MODULE_UPDATE_PUBLIC_KEY: ${{ vars.MODULE_UPDATE_PUBLIC_KEY }}
-      ABI: ${{ inputs.abi || 'arm64-v8a' }}
-      SIGNING_MODE: ${{ inputs.signing || 'test' }}
       GOPROXY: https://proxy.golang.org,direct
       GOSUMDB: sum.golang.org
       UPDATE_SERVER_URL: ${{ vars.UPDATE_SERVER_URL }}
+      APK_PATH: apk-output/guoapp-test.apk
     steps:
-      - name: Require reviewed commits before release signing
-        if: github.event_name == 'workflow_dispatch' && inputs.signing == 'release'
-        env:
-          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
-          SYNC_COMMIT: ${{ needs.sync_upstream.outputs.commit }}
-          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ || "$REVIEWED_COMMIT" != "$SYNC_COMMIT" ]]; then
-            echo '::error::正式签名需要已审查的完整提交 SHA，且必须与本次同步后的提交一致。请先运行 test 并审查该提交；本次未读取正式签名密钥。'
-            exit 1
-          fi
-          if [[ "$BUNDLE_MODE" == hongguo && ! "$REVIEWED_MODULE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::正式签名且内置模块时必须提供已审查的模块完整提交 SHA。'
-            exit 1
-          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && needs.sync_upstream.outputs.commit || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check upstream Android build contract
         run: |
           set -euo pipefail
-          case "$PACKAGE_NAME" in com.guoapp.all|com.guoapp.phoenix|com.guoapp.app) ;; *) exit 1 ;; esac
-          case "$BUNDLE_MODE" in none|hongguo) ;; *) exit 1 ;; esac
           python3 scripts/build_android.py --help | grep -q -- '--abi'
           grep -q 'BUNDLED_MODULES' scripts/app_build.py
           grep -q 'PACKAGE_NAME' android/app/build.gradle.kts
-      - name: Check authorized module access
-        if: github.event_name == 'workflow_dispatch' && inputs.bundled_module == 'hongguo'
-        env:
-          HONGGUO_DEPLOY_KEY: ${{ secrets.HONGGUO_DEPLOY_KEY }}
-        run: |
-          if [[ -z "$HONGGUO_DEPLOY_KEY" ]]; then
-            echo '::error::内置红果需要上游模块仓库授权及 HONGGUO_DEPLOY_KEY；也可以选择 none。'
-            exit 1
-          fi
-      - name: Checkout authorized bundled module
-        if: github.event_name == 'workflow_dispatch' && inputs.bundled_module == 'hongguo'
-        uses: actions/checkout@v4
-        with:
-          repository: guoapp-modules/hongguo
-          ref: ${{ inputs.reviewed_module_commit || '' }}
-          ssh-key: ${{ secrets.HONGGUO_DEPLOY_KEY }}
-          path: bundled-modules/hongguo
-          persist-credentials: false
-      - name: Configure bundled modules
-        env:
-          REVIEWED_MODULE_COMMIT: ${{ inputs.reviewed_module_commit }}
-        run: |
-          set -euo pipefail
-          if [[ "$BUNDLE_MODE" == hongguo ]]; then
-            module_commit=$(git -C bundled-modules/hongguo rev-parse HEAD)
-            if [[ "$SIGNING_MODE" == release && "$module_commit" != "$REVIEWED_MODULE_COMMIT" ]]; then
-              echo '::error::模块实际提交与已审查提交不一致。'
-              exit 1
-            fi
-            printf '内置模块提交：%s\n' "$module_commit"
-            test -s bundled-modules/hongguo/manifest.json
-            test -s bundled-modules/hongguo/main.js
-            echo 'BUNDLED_MODULES=bundled-modules/hongguo' >> "$GITHUB_ENV"
-          else
-            echo 'BUNDLED_MODULES=' >> "$GITHUB_ENV"
-          fi
-      - name: Validate build inputs and signing configuration
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEY_PASSWORD || '' }}
-          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
-        run: |
-          set -euo pipefail
-          case "$ABI" in arm64-v8a|armeabi-v7a|x86_64) ;; *) exit 1 ;; esac
-          case "$SIGNING_MODE" in
-            test)
-              echo '测试签名：可安装体验，但不同次构建不保证能覆盖升级。'
-              ;;
-            release)
-              for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
-                if [[ -z "${!name}" ]]; then
-                  echo "::error::缺少 Actions Secret: $name；配置步骤见 docs/android-apk.md。"
-                  exit 1
-                fi
-              done
-              expected=$(printf '%s' "$ANDROID_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-              if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
-                echo '::error::请配置 Actions Variable ANDROID_CERT_SHA256，填写证书的完整 SHA-256 指纹。'
-                exit 1
-              fi
-              umask 077
-              printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/guoapp-release.jks"
-              echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/guoapp-release.jks" >> "$GITHUB_ENV"
-              ;;
-            *) exit 1 ;;
-          esac
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -234,76 +111,138 @@ jobs:
         run: sdkmanager 'ndk;28.2.13676358'
       - name: Resolve locked Flutter dependencies
         run: flutter pub get --enforce-lockfile
-      - name: Build one Android APK
-        env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && inputs.signing == 'release' && secrets.ANDROID_KEY_PASSWORD || '' }}
+      - name: Build one Android APK without release credentials
         run: |
           set -euo pipefail
           python scripts/build_android.py --abi "$ABI"
           git diff --exit-code -- pubspec.yaml pubspec.lock
-      - name: Verify APK signature and record download information
-        env:
-          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
-        run: |
-          set -euo pipefail
           shopt -s nullglob
           apks=(dist/android/*.apk)
           if [[ ${#apks[@]} -ne 1 ]]; then
             echo '::error::本次构建必须且只能生成一个 APK。'
             exit 1
           fi
-          apk=${apks[0]}
-          badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
-          package=$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
-          if [[ "$package" != "$PACKAGE_NAME" ]]; then
-            echo '::error::APK 包名与选择的包名不一致。'
+          mkdir -p -- "$(dirname "$APK_PATH")"
+          mv -- "${apks[0]}" "$APK_PATH"
+      - &verify-apk
+        name: Verify APK and record download information
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          badging=$("$tools/aapt" dump badging "$APK_PATH")
+          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+          version_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+          native_code=$(sed -n 's/^native-code: //p' <<< "$badging" | tr -d "'" | xargs)
+          if [[ "$package" != "$PACKAGE_NAME" || "$native_code" != "$ABI" || ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::APK 的包名、原生架构或构建号无效。'
             exit 1
           fi
-          version_code=$(printf '%s\n' "$badging" | sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p")
-          native_code=$(printf '%s\n' "$badging" | sed -n 's/^native-code: //p' | tr -d "'" | xargs)
-          if [[ ! "$version_code" =~ ^[1-9][0-9]*$ || "$native_code" != "$ABI" ]]; then
-            echo '::error::APK 构建号无效或原生架构与选择不一致。'
+          signature=$("$tools/apksigner" verify --verbose --print-certs "$APK_PATH")
+          actual=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ { print $2; exit }' <<< "$signature")
+          if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]] || ! grep -qx 'Number of signers: 1' <<< "$signature"; then
+            echo '::error::无法确认 APK 只有一张有效签名证书。'
             exit 1
           fi
-          printf 'APK package=%s ABI=%s versionCode=%s\n' "$package" "$native_code" "$version_code"
-          signature=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk")
-          actual=$(printf '%s\n' "$signature" | awk -F ': ' '/Signer #1 certificate SHA-256 digest:/ { print $2; exit }')
-          actual=$(printf '%s' "$actual" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-          if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]]; then
-            echo '::error::无法读取 APK 签名证书的 SHA-256 指纹。'
-            exit 1
-          fi
-          if [[ "$SIGNING_MODE" == release ]]; then
-            expected=$(printf '%s' "$ANDROID_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ "$APK_PATH" == *-release.apk ]]; then
+            expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
             if [[ "$actual" != "$expected" ]]; then
               echo '::error::APK 的签名证书与 ANDROID_CERT_SHA256 不一致。'
               exit 1
             fi
           fi
-          target="${apk%.apk}-$SIGNING_MODE.apk"
-          mv -- "$apk" "$target"
           {
             echo '## Android APK'
-            printf -- '- 代码提交：%s\n' "$(git rev-parse HEAD)"
-            printf -- '- 应用包名：%s；架构：%s；签名模式：%s；内置模块：%s\n' "$PACKAGE_NAME" "$ABI" "$SIGNING_MODE"
-            printf -- '- APK 构建号：%s；实际架构：%s\n' "$version_code" "$native_code"
-            printf -- '- 文件：%s\n' "$(basename "$target")"
+            printf -- '- 代码提交：%s\n' "$GITHUB_SHA"
+            printf -- '- 应用包名：%s，架构：%s，构建号：%s\n' "$package" "$native_code" "$version_code"
+            printf -- '- 文件：%s，内置站源：无\n' "$(basename "$APK_PATH")"
             printf -- '- 签名证书 SHA-256：%s\n' "$actual"
-            printf -- '- APK SHA-256：%s\n' "$(sha256sum "$target" | cut -d ' ' -f 1)"
-            echo '- 在本次运行页面的 Artifacts 下载 ZIP，解压后安装其中唯一的 APK。'
-            if [[ "$SIGNING_MODE" == test ]]; then
-              echo '- 此包使用测试签名；长期使用和覆盖升级请选择 release 并配置自己的密钥。'
-            fi
+            printf -- '- APK SHA-256：%s\n' "$(sha256sum "$APK_PATH" | cut -d ' ' -f 1)"
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - name: Upload PR test APK
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ env.PACKAGE_NAME }}-${{ env.ABI }}-${{ env.SIGNING_MODE }}-${{ env.BUNDLE_MODE }}
-          path: dist/android/*.apk
+          name: apk-com.guoapp.all-arm64-v8a-test-none
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
-      - name: Remove temporary release keystore
-        if: always()
-        run: rm -f -- "$RUNNER_TEMP/guoapp-release.jks"
+      - name: Upload input for isolated signing
+        if: github.event_name == 'workflow_dispatch'
+        id: signing-input
+        uses: actions/upload-artifact@v4
+        with:
+          name: signing-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  release_sign:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'yuqiuqi/guoapp' && github.ref == 'refs/heads/main'
+    needs: [release_gate, apk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    env:
+      APK_PATH: apk-output/guoapp-release.apk
+    steps:
+      # This runner never checks out source code or restores build caches.
+      - name: Download APK from this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.apk.outputs.signing-input-id }}
+          path: signing-input
+      - name: Check signing input and tools
+        env:
+          INPUT_ID: ${{ needs.apk.outputs.signing-input-id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_ID" =~ ^[1-9][0-9]*$ || ! -f signing-input/guoapp-test.apk || -L signing-input/guoapp-test.apk ]]; then
+            echo '::error::本次构建的待签名 APK 无效。'
+            exit 1
+          fi
+          if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
+            sdkmanager 'build-tools;36.0.0'
+          fi
+      - name: Sign APK with the existing release key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::缺少 Actions Secret: ${name}。请按 docs/android-apk.md 核对原签名配置。"
+              exit 1
+            fi
+          done
+          expected=$(printf '%s' "$ANDROID_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::请核对 Actions Variable ANDROID_CERT_SHA256 中的完整证书指纹。'
+            exit 1
+          fi
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/guoapp-keystore.XXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          mkdir -p -- "$(dirname "$APK_PATH")"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$APK_PATH" signing-input/guoapp-test.apk
+      - *verify-apk
+      - name: Upload verified release APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: apk-com.guoapp.all-arm64-v8a-release-none
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
