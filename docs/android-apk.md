@@ -1,16 +1,23 @@
-# 用 GitHub Actions 生成并安装一个 Android APK
+# 用 GitHub Actions 一键生成真果鉴与红果鉴 Android APK
 
-这个流程只构建 Android，将一个 APK 上传到 Actions 的 Artifacts，保留 14 天，不创建 tag 或 GitHub Release。Android 正式签名密钥可以免费生成，自行安装 APK 不需要购买证书或注册 Google Play 开发者账号。
+这个流程只构建 Android，一次手动运行生成两个独立的正式签名 APK，分别作为 Actions Artifacts 上传，保留 14 天；不创建 tag 或 GitHub Release。Android 正式签名密钥可以免费生成，自行安装 APK 不需要购买证书或注册 Google Play 开发者账号。
 
 ## 一、打包内容与覆盖升级
 
-手动打包固定生成与旧真果鉴包名相同的 `com.guoapp.all`，使用小米 17 对应的 `arm64-v8a`，并使用仓库里已配置的正式密钥。小米 17 搭载第五代骁龙 8 至尊版。参见[小米官方参数](https://www.mi.com/prod/xiaomi-17/specs)和 [Android ABI 文档](https://developer.android.com/ndk/guides/abis#arm64-v8a)。
+手动打包固定生成以下两个包，均使用小米 17 对应的 `arm64-v8a`、同一源码提交与构建号，以及仓库里已配置的正式签名密钥。
+
+| 下载 ZIP | 内含 APK | Android 包名 |
+| --- | --- | --- |
+| `真果鉴.zip` | `zhenguojian-release.apk` | `com.guoapp.all` |
+| `红果鉴.zip` | `hongguojian-release.apk` | `com.guoapp.phoenix` |
+
+两者可在同一手机上分别安装。ZIP 名称用于区分包名；新版仍沿用上游“小果影视”应用名称和模块架构，不代表内置不同站源。若旧红果鉴与旧真果鉴使用不同的签名密钥，则本流程的同一正式证书不一定能覆盖两者。小米 17 搭载第五代骁龙 8 至尊版。参见[小米官方参数](https://www.mi.com/prod/xiaomi-17/specs)和 [Android ABI 文档](https://developer.android.com/ndk/guides/abis#arm64-v8a)。
 
 新版小果影视默认不内置站源。安装后在 **我的 → 模块** 中按需添加有权使用且信任的模块。可选仓库变量 `MODULE_UPDATE_URL` 和 `MODULE_UPDATE_PUBLIC_KEY` 用于可信模块更新服务及其公开验签密钥。
 
 覆盖升级要求原安装的包名与签名证书均匹配，且新 APK 的构建号不低于已安装的版本。请先导出备份。旧版到新版的数据迁移需要实机验证。
 
-PR CI 自动生成内部测试 APK，供检查包名、ABI、构建号和安装体验。测试签名可能随构建变化，适合独立测试设备。
+PR CI 自动构建两个内部测试 APK，在签名前校验包名、ABI、相同构建号及有效签名。两者必须同时通过才能作为正式构建依据。测试签名可能随构建变化，适合独立测试设备。
 
 ### 同步上游后再打包
 
@@ -97,14 +104,14 @@ keytool -list -v -keystore "$HOME/guoapp-signing/guoapp-release.jks" -alias guoa
 
 1. 打开仓库 **Actions → Build Android APK → Run workflow**。
 2. 保持分支为 `main`，点击运行。无需填写包名、架构、签名、SHA 或模块。
-3. 等运行成功后，在 **Artifacts** 下载唯一的正式包 `apk-com.guoapp.all-arm64-v8a-release-none`，解压后得到 `guoapp-release.apk`。正式 APK 上传后，流程会清理本次运行的临时签名输入。
+3. 运行成功后，在 **Artifacts** 分别下载 `真果鉴` 和 `红果鉴`（GitHub 下载为两个 ZIP），各自解压得到一个对应的正式 APK。两个 APK 均完成校验后才上传正式产物；随后清理本次运行的临时签名输入。
 4. 运行摘要会显示 APK 的包名、实际 ABI、构建号、签名证书 SHA-256 及 APK SHA-256。首次构建需要下载 Flutter、Android SDK、NDK 和项目依赖。
 
 编译或签名失败时，已上传的临时签名输入最多保留一天。如果重试时输入已过期，从 **Run workflow** 开始一次新的运行。
 
 若正式包已上传，只有 `release_cleanup` 失败，选择 **Re-run failed jobs** 即可重试清理。
 
-PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 的 PR 可能需要仓库维护者批准 CI 运行。
+PR 的测试产物 `android-dual-apk-ci` 包含两个测试签名 APK，可从 PR 的 **Checks → Build Android APK** 下载。手动正式打包不保留该测试产物。来自 fork 的 PR 可能需要仓库维护者批准 CI 运行。
 
 ## 六、在 Android 手机上安装与更新
 
@@ -122,6 +129,6 @@ PR 测试包可从 PR 的 **Checks → Build Android APK** 下载。来自 fork 
 
 ## 签名文件的处理范围
 
-编译和 PR CI 使用测试签名，均不读取 Actions Secrets。手动运行在独立的 GitHub 托管任务中下载本次运行的 APK，用 Android SDK 的 `apksigner` 签名。签名任务不检出项目代码、不使用构建缓存，也不运行项目脚本；临时密钥在签名步骤结束时清理。正式包上传成功后，单独的清理任务使用 Actions 写权限删除本次运行的临时签名输入。
+编译和 PR CI 使用测试签名，均不读取 Actions Secrets。手动运行在独立的 GitHub 托管任务中下载本次运行的 APK，先核验两个输入 APK，再用 Android SDK 的 `apksigner` 分别签名。签名任务不检出项目代码、不使用构建缓存，也不运行项目脚本；临时密钥在签名步骤结束时清理。正式包上传成功后，单独的清理任务使用 Actions 写权限删除本次运行的临时签名输入。
 
-正式产物通过包名、ABI、构建号、签名有效性和 `ANDROID_CERT_SHA256` 核验后才上传。缺少原密钥、指纹或合格的 PR CI 时，正式流程会失败。
+两个正式产物都必须通过各自包名、ABI、相同构建号、签名有效性和 `ANDROID_CERT_SHA256` 核验后，才分别上传。缺少原密钥、指纹或合格的 PR CI 时，正式流程会失败。

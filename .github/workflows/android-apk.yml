@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 env:
-  PACKAGE_NAME: com.guoapp.all
   ABI: arm64-v8a
 
 jobs:
@@ -76,7 +75,7 @@ jobs:
     needs: release_gate
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.release_gate.result == 'success') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     outputs:
       signing-input-id: ${{ steps.signing-input.outputs.artifact-id }}
     env:
@@ -86,7 +85,8 @@ jobs:
       GOPROXY: https://proxy.golang.org,direct
       GOSUMDB: sum.golang.org
       UPDATE_SERVER_URL: ${{ vars.UPDATE_SERVER_URL }}
-      APK_PATH: apk-output/guoapp-test.apk
+      APK_DIR: apk-output
+      APK_MODE: test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -126,19 +126,30 @@ jobs:
         run: sdkmanager 'ndk;28.2.13676358'
       - name: Resolve locked Flutter dependencies
         run: flutter pub get --enforce-lockfile
-      - name: Build one Android APK without release credentials
+      - name: Build both Android APKs without release credentials
         run: |
           set -euo pipefail
-          python scripts/build_android.py --abi "$ABI"
-          git diff --exit-code -- pubspec.yaml pubspec.lock
           shopt -s nullglob
-          apks=(dist/android/*.apk)
-          if [[ ${#apks[@]} -ne 1 ]]; then
-            echo '::error::本次构建必须且只能生成一个 APK。'
-            exit 1
-          fi
-          mkdir -p -- "$(dirname "$APK_PATH")"
-          mv -- "${apks[0]}" "$APK_PATH"
+          mkdir -p -- "$APK_DIR"
+          for variant in zhenguojian hongguojian; do
+            case "$variant" in
+              zhenguojian) export PACKAGE_NAME=com.guoapp.all ;;
+              hongguojian) export PACKAGE_NAME=com.guoapp.phoenix ;;
+            esac
+            if [[ "$variant" == hongguojian ]]; then
+              flutter clean
+              flutter pub get --enforce-lockfile
+            fi
+            rm -rf -- dist/android
+            python scripts/build_android.py --abi "$ABI"
+            git diff --exit-code -- pubspec.yaml pubspec.lock
+            apks=(dist/android/*.apk)
+            if [[ ${#apks[@]} -ne 1 ]]; then
+              echo "::error::$variant 必须且只能生成一个 APK。"
+              exit 1
+            fi
+            mv -- "${apks[0]}" "$APK_DIR/$variant-test.apk"
+          done
       - &verify-apk
         name: Verify APK and record download information
         env:
@@ -146,42 +157,65 @@ jobs:
         run: |
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/36.0.0"
-          badging=$("$tools/aapt" dump badging "$APK_PATH")
-          package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
-          version_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
-          native_code=$(sed -n 's/^native-code: //p' <<< "$badging" | tr -d "'" | xargs)
-          if [[ "$package" != "$PACKAGE_NAME" || "$native_code" != "$ABI" || ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::APK 的包名、原生架构或构建号无效。'
+          shopt -s nullglob
+          apks=("$APK_DIR"/*.apk)
+          if [[ ${#apks[@]} -ne 2 ]]; then
+            echo '::error::必须且只能有两个 APK。'
             exit 1
           fi
-          signature=$("$tools/apksigner" verify --verbose --print-certs "$APK_PATH")
-          actual=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ { print $2; exit }' <<< "$signature")
-          if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]] || ! grep -qx 'Number of signers: 1' <<< "$signature"; then
-            echo '::error::无法确认 APK 只有一张有效签名证书。'
-            exit 1
-          fi
-          if [[ "$APK_PATH" == *-release.apk ]]; then
-            expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-            if [[ "$actual" != "$expected" ]]; then
-              echo '::error::APK 的签名证书与 ANDROID_CERT_SHA256 不一致。'
+          first_version=
+          for variant in zhenguojian hongguojian; do
+            case "$variant" in
+              zhenguojian) PACKAGE_NAME=com.guoapp.all ;;
+              hongguojian) PACKAGE_NAME=com.guoapp.phoenix ;;
+            esac
+            APK_PATH="$APK_DIR/$variant-$APK_MODE.apk"
+            if [[ ! -f "$APK_PATH" || -L "$APK_PATH" ]]; then
+              echo "::error::$variant APK 不存在或不是普通文件。"
               exit 1
             fi
-          fi
-          {
-            echo '## Android APK'
-            printf -- '- 代码提交：%s\n' "$GITHUB_SHA"
-            printf -- '- 应用包名：%s，架构：%s，构建号：%s\n' "$package" "$native_code" "$version_code"
-            printf -- '- 文件：%s，内置站源：无\n' "$(basename "$APK_PATH")"
-            printf -- '- 签名证书 SHA-256：%s\n' "$actual"
-            printf -- '- APK SHA-256：%s\n' "$(sha256sum "$APK_PATH" | cut -d ' ' -f 1)"
-          } >> "$GITHUB_STEP_SUMMARY"
+            badging=$("$tools/aapt" dump badging "$APK_PATH")
+            package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+            version_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+            native_code=$(sed -n 's/^native-code: //p' <<< "$badging" | tr -d "'" | xargs)
+            if [[ "$package" != "$PACKAGE_NAME" || "$native_code" != "$ABI" || ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+              echo '::error::APK 的包名、原生架构或构建号无效。'
+              exit 1
+            fi
+            if [[ -n "$first_version" && "$version_code" != "$first_version" ]]; then
+              echo '::error::两个 APK 的构建号不同。'
+              exit 1
+            fi
+            first_version=$version_code
+            signature=$("$tools/apksigner" verify --verbose --print-certs "$APK_PATH")
+            actual=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ { print $2; exit }' <<< "$signature")
+            if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]] || ! grep -qx 'Number of signers: 1' <<< "$signature"; then
+              echo '::error::无法确认 APK 只有一张有效签名证书。'
+              exit 1
+            fi
+            if [[ "$APK_MODE" == release ]]; then
+              expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+              if [[ "$actual" != "$expected" ]]; then
+                echo '::error::APK 的签名证书与 ANDROID_CERT_SHA256 不一致。'
+                exit 1
+              fi
+            fi
+            {
+              printf '## Android APK: %s\n' "$variant"
+              printf -- '- 代码提交：%s\n' "$GITHUB_SHA"
+              printf -- '- 应用包名：%s，架构：%s，构建号：%s\n' "$package" "$native_code" "$version_code"
+              printf -- '- 文件：%s，内置站源：无\n' "$(basename "$APK_PATH")"
+              printf -- '- 签名证书 SHA-256：%s\n' "$actual"
+              printf -- '- APK SHA-256：%s\n' "$(sha256sum "$APK_PATH" | cut -d ' ' -f 1)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
       # The signing gate reads this successful step from GitHub's jobs API.
       - name: 'PR #${{ github.event.pull_request.number }} tested tree ${{ steps.source.outputs.tree }}'
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: apk-com.guoapp.all-arm64-v8a-test-none
-          path: ${{ env.APK_PATH }}
+          name: android-dual-apk-ci
+          path: apk-output/*-test.apk
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
@@ -191,7 +225,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: signing-input-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.APK_PATH }}
+          path: apk-output/*-test.apk
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -203,7 +237,8 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     env:
-      APK_PATH: apk-output/guoapp-release.apk
+      APK_DIR: apk-output
+      APK_MODE: release
     steps:
       # This runner never checks out source code or restores build caches.
       - name: Download APK from this run
@@ -217,14 +252,73 @@ jobs:
           INPUT_ID: ${{ needs.apk.outputs.signing-input-id }}
         run: |
           set -euo pipefail
-          if [[ ! "$INPUT_ID" =~ ^[1-9][0-9]*$ || ! -f signing-input/guoapp-test.apk || -L signing-input/guoapp-test.apk ]]; then
+          if [[ ! "$INPUT_ID" =~ ^[1-9][0-9]*$ ]]; then
             echo '::error::本次构建的待签名 APK 无效。'
             exit 1
           fi
           if [[ ! -x "$ANDROID_HOME/build-tools/36.0.0/apksigner" ]]; then
             sdkmanager 'build-tools;36.0.0'
           fi
-      - name: Sign APK with the existing release key
+      - name: Verify both inputs before accessing release credentials
+        env:
+          APK_DIR: signing-input
+          APK_MODE: test
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          shopt -s nullglob
+          apks=("$APK_DIR"/*.apk)
+          if [[ ${#apks[@]} -ne 2 ]]; then
+            echo '::error::必须且只能有两个 APK。'
+            exit 1
+          fi
+          first_version=
+          for variant in zhenguojian hongguojian; do
+            case "$variant" in
+              zhenguojian) PACKAGE_NAME=com.guoapp.all ;;
+              hongguojian) PACKAGE_NAME=com.guoapp.phoenix ;;
+            esac
+            APK_PATH="$APK_DIR/$variant-$APK_MODE.apk"
+            if [[ ! -f "$APK_PATH" || -L "$APK_PATH" ]]; then
+              echo "::error::$variant APK 不存在或不是普通文件。"
+              exit 1
+            fi
+            badging=$("$tools/aapt" dump badging "$APK_PATH")
+            package=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+            version_code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+            native_code=$(sed -n 's/^native-code: //p' <<< "$badging" | tr -d "'" | xargs)
+            if [[ "$package" != "$PACKAGE_NAME" || "$native_code" != "$ABI" || ! "$version_code" =~ ^[1-9][0-9]*$ ]]; then
+              echo '::error::APK 的包名、原生架构或构建号无效。'
+              exit 1
+            fi
+            if [[ -n "$first_version" && "$version_code" != "$first_version" ]]; then
+              echo '::error::两个 APK 的构建号不同。'
+              exit 1
+            fi
+            first_version=$version_code
+            signature=$("$tools/apksigner" verify --verbose --print-certs "$APK_PATH")
+            actual=$(awk -F ': ' '/^Signer #1 certificate SHA-256 digest:/ { print $2; exit }' <<< "$signature")
+            if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]] || ! grep -qx 'Number of signers: 1' <<< "$signature"; then
+              echo '::error::无法确认 APK 只有一张有效签名证书。'
+              exit 1
+            fi
+            if [[ "$APK_MODE" == release ]]; then
+              expected=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+              if [[ "$actual" != "$expected" ]]; then
+                echo '::error::APK 的签名证书与 ANDROID_CERT_SHA256 不一致。'
+                exit 1
+              fi
+            fi
+            {
+              printf '## Android APK: %s\n' "$variant"
+              printf -- '- 代码提交：%s\n' "$GITHUB_SHA"
+              printf -- '- 应用包名：%s，架构：%s，构建号：%s\n' "$package" "$native_code" "$version_code"
+              printf -- '- 文件：%s，内置站源：无\n' "$(basename "$APK_PATH")"
+              printf -- '- 签名证书 SHA-256：%s\n' "$actual"
+              printf -- '- APK SHA-256：%s\n' "$(sha256sum "$APK_PATH" | cut -d ' ' -f 1)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Sign both APKs with the existing release key
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -249,20 +343,32 @@ jobs:
           trap 'rm -f -- "$keystore"' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
           unset ANDROID_KEYSTORE_BASE64
-          mkdir -p -- "$(dirname "$APK_PATH")"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
-            --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
-            --out "$APK_PATH" signing-input/guoapp-test.apk
+          mkdir -p -- "$APK_DIR"
+          for variant in zhenguojian hongguojian; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+              --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$APK_DIR/$variant-release.apk" "signing-input/$variant-test.apk"
+          done
       - *verify-apk
-      - name: Upload verified release APK
+      - name: Upload verified 真果鉴 APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: apk-com.guoapp.all-arm64-v8a-release-none
-          path: ${{ env.APK_PATH }}
+          name: 真果鉴
+          path: apk-output/zhenguojian-release.apk
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+          overwrite: true
+      - name: Upload verified 红果鉴 APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: 红果鉴
+          path: apk-output/hongguojian-release.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          overwrite: true
 
   release_cleanup:
     needs: release_sign
